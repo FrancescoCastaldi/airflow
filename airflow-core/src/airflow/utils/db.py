@@ -1643,34 +1643,36 @@ def _create_global_lock_postgresql(
         owns_connection = False
 
     try:
+        timeout_value = f"{lock_timeout}s"
         if _USE_PSYCOPG3:
             conn.execute(
                 text("SELECT set_config('lock_timeout', :timeout, false)"),
-                {"timeout": str(lock_timeout)},
+                {"timeout": timeout_value},
             )
         else:
-            conn.execute(text("SET LOCK_TIMEOUT to :timeout"), {"timeout": lock_timeout})
+            conn.execute(text("SET LOCK_TIMEOUT to :timeout"), {"timeout": timeout_value})
         # The last statement run on this connection before the yield must have no bound parameter:
         # under psycopg3 a parameterized statement keeps its snapshot while the connection sits idle
         # in transaction, and CREATE INDEX CONCURRENTLY run by a migration in this process would
         # wait on it forever.
         conn.execute(text(f"SELECT pg_advisory_lock({int(lock.value)})"))
 
-        yield
+        try:
+            yield
+        finally:
+            if _USE_PSYCOPG3:
+                conn.execute(text("SELECT set_config('lock_timeout', '0', false)"))
+            else:
+                conn.execute(text("SET LOCK_TIMEOUT TO DEFAULT"))
+
+            result = conn.execute(text("SELECT pg_advisory_unlock(:id)"), {"id": lock.value}).fetchone()
+
+            if result is None:
+                raise RuntimeError("Error releasing DB lock!")
+            (unlocked,) = result
+            if not unlocked:
+                raise RuntimeError("Error releasing DB lock!")
     finally:
-        if _USE_PSYCOPG3:
-            conn.execute(text("SELECT set_config('lock_timeout', '0', false)"))
-        else:
-            conn.execute(text("SET LOCK_TIMEOUT TO DEFAULT"))
-
-        result = conn.execute(text("SELECT pg_advisory_unlock(:id)"), {"id": lock.value}).fetchone()
-
-        if result is None:
-            raise RuntimeError("Error releasing DB lock!")
-        (unlocked,) = result
-        if not unlocked:
-            raise RuntimeError("Error releasing DB lock!")
-
         if owns_connection:
             conn.close()
 

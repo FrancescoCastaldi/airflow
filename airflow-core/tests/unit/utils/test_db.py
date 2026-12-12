@@ -31,7 +31,9 @@ from alembic.migration import MigrationContext
 from alembic.runtime.environment import EnvironmentContext
 from alembic.script import ScriptDirectory
 from sqlalchemy import Column, Integer, MetaData, String, Table, delete, select, text
-from sqlalchemy.orm import declarative_base
+from sqlalchemy.engine import Connection, Dialect, Engine
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session, declarative_base
 
 from airflow import settings
 from airflow.models import Base as airflow_base
@@ -519,6 +521,76 @@ def test_postgres_migration_lock_does_not_block_create_index_concurrently():
         finally:
             ddl.execute(text("RESET statement_timeout"))
             ddl.execute(text(f"DROP TABLE IF EXISTS {table}"))
+
+
+def _mock_postgres_session(mocker, conn):
+    dialect = mocker.MagicMock(spec=Dialect)
+    dialect.name = "postgresql"
+    engine = mocker.MagicMock(spec=Engine)
+    engine.dialect = dialect
+    engine.connect.return_value = conn
+    session = mocker.MagicMock(spec=Session)
+    session.get_bind.return_value = engine
+    return session
+
+
+@pytest.mark.parametrize("use_psycopg3", [True, False], ids=["psycopg3", "psycopg2"])
+def test_create_global_lock_postgresql_passes_timeout_in_seconds(mocker, use_psycopg3):
+    """Postgres lock_timeout must be passed in seconds and unlocked on exit."""
+    conn = mocker.MagicMock(spec=Connection)
+    conn.execute.return_value.fetchone.return_value = (1,)
+    session = _mock_postgres_session(mocker, conn)
+    mocker.patch("airflow.utils.db._USE_PSYCOPG3", use_psycopg3)
+
+    with create_global_lock(session=session, lock=DBLocks.MIGRATIONS, lock_timeout=1800):
+        pass
+
+    executed = [
+        (str(call.args[0]), call.args[1] if len(call.args) > 1 else None)
+        for call in conn.execute.call_args_list
+    ]
+    if use_psycopg3:
+        assert executed == [
+            ("SELECT set_config('lock_timeout', :timeout, false)", {"timeout": "1800s"}),
+            (f"SELECT pg_advisory_lock({int(DBLocks.MIGRATIONS.value)})", None),
+            ("SELECT set_config('lock_timeout', '0', false)", None),
+            ("SELECT pg_advisory_unlock(:id)", {"id": DBLocks.MIGRATIONS.value}),
+        ]
+    else:
+        assert executed == [
+            ("SET LOCK_TIMEOUT to :timeout", {"timeout": "1800s"}),
+            (f"SELECT pg_advisory_lock({int(DBLocks.MIGRATIONS.value)})", None),
+            ("SET LOCK_TIMEOUT TO DEFAULT", None),
+            ("SELECT pg_advisory_unlock(:id)", {"id": DBLocks.MIGRATIONS.value}),
+        ]
+    conn.close.assert_called_once()
+
+
+@pytest.mark.parametrize("use_psycopg3", [True, False], ids=["psycopg3", "psycopg2"])
+def test_create_global_lock_postgresql_lock_failure_does_not_mask_error(mocker, use_psycopg3):
+    """A lock-acquisition timeout must propagate without resetting/unlocking on an aborted tx."""
+    conn = mocker.MagicMock(spec=Connection)
+    lock_err = OperationalError("SELECT pg_advisory_lock", None, RuntimeError("lock timeout"))
+
+    def fail_on_advisory_lock(stmt, params=None):
+        if "pg_advisory_lock" in str(stmt):
+            raise lock_err
+        return mocker.MagicMock()
+
+    conn.execute.side_effect = fail_on_advisory_lock
+    session = _mock_postgres_session(mocker, conn)
+    mocker.patch("airflow.utils.db._USE_PSYCOPG3", use_psycopg3)
+
+    with (
+        pytest.raises(OperationalError) as exc_info,
+        create_global_lock(session=session, lock=DBLocks.MIGRATIONS, lock_timeout=1800),
+    ):
+        pytest.fail("Lock failure should raise before entering body")
+
+    assert exc_info.value is lock_err
+    executed_sql = [str(call.args[0]) for call in conn.execute.call_args_list]
+    assert not any("pg_advisory_unlock" in sql or "'0'" in sql or "DEFAULT" in sql for sql in executed_sql)
+    conn.close.assert_called_once()
 
 
 class TestAutocommitEngineForMySQL:
