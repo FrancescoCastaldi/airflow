@@ -4694,6 +4694,60 @@ async def test_trigger_failure_after_event(is_asset_watcher, expected_failure):
     assert bool(runner.failed_triggers) is expected_failure
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("is_asset_watcher", "should_raise", "expected_event"),
+    [
+        pytest.param(
+            True,
+            True,
+            "Watcher exited with an error before sending an event.",
+            id="asset_watcher_error",
+        ),
+        pytest.param(
+            True,
+            False,
+            "Watcher exited without sending an event.",
+            id="asset_watcher_clean_exit",
+        ),
+        pytest.param(
+            False,
+            True,
+            "Trigger exited without sending an event. Dependent tasks will be failed.",
+            id="deferred_task_error",
+        ),
+    ],
+)
+async def test_trigger_exit_before_event_log_message(is_asset_watcher, should_raise, expected_event, caplog):
+    """Asset watchers exiting before sending an event log watcher-specific messages."""
+
+    async def exit_before_event():
+        if should_raise:
+            raise ValueError("Deliberate trigger failure")
+
+    runner = TriggerRunner()
+    task = asyncio.create_task(exit_before_event())
+    runner.triggers[1] = {
+        "task": task,
+        "is_watcher": True,
+        "is_asset_watcher": is_asset_watcher,
+        "name": "test_trigger",
+        "events": 0,
+    }
+
+    await asyncio.sleep(0)
+    with caplog.at_level(logging.ERROR):
+        await runner.cleanup_finished_triggers()
+
+    assert expected_event in caplog
+    if is_asset_watcher:
+        assert "Trigger exited without sending an event. Dependent tasks will be failed." not in caplog
+    assert len(runner.failed_triggers) == 1
+    trigger_id, exc = runner.failed_triggers[0]
+    assert trigger_id == 1
+    assert isinstance(exc, ValueError) is should_raise
+
+
 def test_failed_trigger(session, dag_maker, supervisor_builder):
     """
     Checks that the triggerer will correctly fail task instances that depend on
